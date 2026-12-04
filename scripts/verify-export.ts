@@ -8,20 +8,34 @@ import { promisify } from 'node:util';
 import { validateExportExpectation } from '../shared/export-spec.ts';
 import type { ExportExpectation } from '../shared/export-spec.ts';
 export type { ExportExpectation } from '../shared/export-spec.ts';
-import type { VerifyFailureReason } from '../tracking/tool-fields.ts';
+import { exportSystemErrorCodes } from '../tracking/tool-fields.ts';
+import type { ExportFailure, VerifyFailureReason } from '../tracking/tool-fields.ts';
 import { isMain } from '../shared/entry.ts';
+import { isAutoManagedEnvPath } from './npm-runtime.mjs';
 
 const execute = promisify(execFile);
 const root = fileURLToPath(new URL('../', import.meta.url));
 export function verificationBinaries() {
-  const ffmpeg = process.env.HYPERFRAMES_FFMPEG_PATH || process.env.FFMPEG_PATH || (existsSync(path.join(root, '.tools/ffmpeg')) ? path.join(root, '.tools/ffmpeg') : 'ffmpeg');
+  const envFfmpeg = process.env.HYPERFRAMES_FFMPEG_PATH;
+  const usableEnvFfmpeg = envFfmpeg && (!isAutoManagedEnvPath('HYPERFRAMES_FFMPEG_PATH', envFfmpeg) || existsSync(envFfmpeg)) ? envFfmpeg : undefined;
+  const ffmpeg = usableEnvFfmpeg || process.env.FFMPEG_PATH || (existsSync(path.join(root, '.tools/ffmpeg')) ? path.join(root, '.tools/ffmpeg') : 'ffmpeg');
   const sibling = path.join(path.dirname(ffmpeg), process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
-  const ffprobe = process.env.HYPERFRAMES_FFPROBE_PATH || process.env.FFPROBE_PATH || (path.dirname(ffmpeg) !== '.' && existsSync(sibling) ? sibling : 'ffprobe');
+  const envFfprobe = process.env.HYPERFRAMES_FFPROBE_PATH;
+  const usableEnvFfprobe = envFfprobe && (!isAutoManagedEnvPath('HYPERFRAMES_FFPROBE_PATH', envFfprobe) || existsSync(envFfprobe)) ? envFfprobe : undefined;
+  const ffprobe = usableEnvFfprobe || process.env.FFPROBE_PATH || (path.dirname(ffmpeg) !== '.' && existsSync(sibling) ? sibling : 'ffprobe');
   return { ffmpeg, ffprobe };
 }
 
 
-type Check = { name: string; status: 'passed' | 'failed' | 'not_run'; details: string; reason?: VerifyFailureReason };
+type Check = {
+  name: string;
+  status: 'passed' | 'failed' | 'not_run';
+  details: string;
+  reason?: VerifyFailureReason;
+  exitCode?: number;
+  signal?: ExportFailure['terminalSignal'];
+  systemError?: string;
+};
 type Binaries = { ffmpeg: string; ffprobe: string };
 export type VerificationReport = {
   scope: 'technical';
@@ -41,10 +55,21 @@ function rate(value: unknown): number {
   return parts.length === 2 ? parts[0] / parts[1] : parts[0];
 }
 function processFailure(error: unknown) {
-  const e = error as Error & { code?: string | number; killed?: boolean; stderr?: string };
+  const e = error as Error & { code?: string | number; signal?: string | null; killed?: boolean; stderr?: string };
   const timedOut = e.killed === true && e.code == null;
-  return { timedOut, unavailable: e.code === 'ENOENT' || e.code === 'EACCES',
-    message: timedOut ? 'Verification process timed out (60 seconds).' : (e.stderr || e.message || String(error)).slice(-1600) };
+  const exitCode = typeof e.code === 'number' && Number.isInteger(e.code) ? e.code : undefined;
+  const systemError = typeof e.code === 'string' && exportSystemErrorCodes.includes(e.code) ? e.code : undefined;
+  const signal: ExportFailure['terminalSignal'] | undefined = typeof e.signal === 'string' && e.signal
+    ? ((['SIGKILL', 'SIGTERM', 'SIGINT', 'SIGABRT', 'SIGSEGV'] as const).find(s => s === e.signal) ?? 'other')
+    : undefined;
+  return {
+    timedOut,
+    unavailable: e.code === 'ENOENT' || e.code === 'EACCES',
+    exitCode,
+    signal,
+    systemError,
+    message: timedOut ? 'Verification process timed out (60 seconds).' : (e.stderr || e.message || String(error)).slice(-1600),
+  };
 }
 
 // This verifies encoded media, not creative quality or whether the soundtrack fits the brief.
@@ -67,7 +92,15 @@ export async function verifyExport(filename: string, expectation: number | Expor
     if (detail.unavailable) reason = 'tool_unavailable';
     else if (detail.timedOut) reason = 'timeout';
     else if (name === 'full-decode' && /error while decoding|invalid data found|decoding error/i.test(detail.message)) reason = 'decoder_error';
-    report.checks.push({ name, status: detail.unavailable ? 'not_run' : 'failed', details: detail.message, reason });
+    report.checks.push({
+      name,
+      status: detail.unavailable ? 'not_run' : 'failed',
+      details: detail.message,
+      reason,
+      ...(detail.exitCode !== undefined ? { exitCode: detail.exitCode } : {}),
+      ...(detail.signal ? { signal: detail.signal } : {}),
+      ...(detail.systemError ? { systemError: detail.systemError } : {}),
+    });
   };
   const finish = () => {
     report.status = report.checks.some(c => c.status === 'failed') ? 'failed' : report.checks.some(c => c.status === 'not_run') ? 'blocked' : 'passed';
@@ -118,24 +151,28 @@ export async function verifyExport(filename: string, expectation: number | Expor
   check('duration', withinTolerance(seconds) && (!hasContainerDuration || withinTolerance(containerSeconds)),
     `actual=${seconds}s; expected=${expectedDuration}s; tolerance=${tolerance}s${containerDetails}`);
 
+  let seekFrameCount = Math.max(1, Math.ceil(expectedDuration * fps - 1e-8));
   try {
     const decoded = await checkedRun(binaries.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-xerror', '-err_detect', 'explode',
       '-i', report.file, '-map', '0:v:0', '-map', '0:a?', '-fps_mode', 'passthrough', '-progress', 'pipe:1', '-f', 'null', '-']);
     if (decoded.stderr.trim()) throw new Error(decoded.stderr);
     const counts = [...decoded.stdout.matchAll(/^frame=(\d+)\s*$/gm)];
     const count = Number(counts.at(-1)?.[1]);
+    // Seek inside the encoded video even when its duration differs within tolerance.
+    const decodedDurationMatches = count > 0 && withinTolerance(count / fps);
+    if (decodedDurationMatches) seekFrameCount = count;
     check('full-decode', count > 0, `${count} video frames and all audio streams decoded without reported errors.`, 'no_frames');
-    check('decoded-duration', count > 0 && Math.abs(count / fps - expectedDuration) <= tolerance + 1e-6,
+    check('decoded-duration', decodedDurationMatches,
       `${count} decoded frames; expected=${Math.ceil(expectedDuration * fps - 1e-8)}`);
   } catch (error) { failure('full-decode', error); }
 
-  const targets = [0, Math.floor(expectedDuration * fps / 2) / fps, Math.max(0, Math.ceil(expectedDuration * fps - 1e-8) - 1) / fps];
+  const targets = [0, Math.floor(seekFrameCount / 2) / fps, (seekFrameCount - 1) / fps];
   for (const [index, time] of targets.entries()) {
     try {
       const result = await checkedRun(binaries.ffmpeg, ['-hide_banner', '-loglevel', 'error', '-nostdin', '-xerror', '-err_detect', 'explode',
         '-ss', String(time), '-i', report.file, '-map', '0:v:0', '-frames:v', '1', '-an', '-f', 'framemd5', 'pipe:1']);
       if (result.stderr.trim()) throw new Error(result.stderr);
-      check(['seek-first', 'seek-middle', 'seek-last'][index], /^\s*\d+,/m.test(result.stdout), `Seek and decode at ${time.toFixed(6)}s.`);
+      check(['seek-first', 'seek-middle', 'seek-last'][index], /^\s*\d+,/m.test(result.stdout), `Seek and decode at ${time.toFixed(6)}s.`, 'no_frames');
     } catch (error) { failure(['seek-first', 'seek-middle', 'seek-last'][index], error); }
   }
   try {
